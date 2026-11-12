@@ -619,7 +619,9 @@ static void stampPagedAttn(PagedAttnOp op) {
   // 单遍 softmax 只留一块的分数，不再按整行开满；归一化前后的输出与 q 同宽。
   int64_t scoresBytes = tokens * op.getSlotTokens() * elemBytes;
   int64_t outBytes = tokens * headDim * elemBytes;
-  // 累加器与 running 统计全程是 fp32，单遍算法不让中间量落到 f16。
+  // 累加器与 running 统计是 fp32；每块的 PV 乘积仍按算子契约先落 f16 再加进
+  // 累加器。`bytes` 记该相流式读写的缓冲区，所以 PV 相记的是 f32 累加器，
+  // f16 乘积是块内临时值，不是这一相的主缓冲。
   int64_t accBytes = tokens * headDim * 4;
   int64_t statBytes = tokens * 4;
 
@@ -639,7 +641,8 @@ static void stampPagedAttn(PagedAttnOp op) {
       // 3 本块求和 → running sum。
       makePhase(ctx, 3, statBytes, FunctionalUnit::VPU, false, {2},
                 /*perBlock=*/true),
-      // 4 PV：累加器先按 alpha 重标定，再加本块的未归一化贡献。读一块 V。
+      // 4 PV：累加器先按 alpha 重标定，再加本块的未归一化贡献（乘积落 f16）。
+      // 读一块 V。
       makePhase(ctx, 4, accBytes, FunctionalUnit::NMU, false, {2},
                 /*perBlock=*/true, kvBlockBytes),
       // 5 除以 running sum 写回。与 softmax 链的末相共用一个块，整算子只跑一次。

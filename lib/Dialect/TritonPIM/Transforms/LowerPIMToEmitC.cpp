@@ -270,6 +270,12 @@ static uint16_t pim_f32_to_f16(float f) {
   if (rem > 0x1000u || (rem == 0x1000u && (half & 1u))) half++;
   return half;
 }
+// 块表项必须是已分配的物理槽。主机在启动前已逐项预检，设备侧再兜底一次：
+// 非法项不能夹成槽 0 继续算，那会把坏数据读成另一个请求的缓存。
+static int pim_block_slot(int slot, int poolSlots) {
+  if (slot < 0 || slot >= poolSlots) abort();
+  return slot;
+}
 )C";
 
 // Storage element type -> the C type the emitted pointer parameter uses.
@@ -2821,8 +2827,17 @@ struct TritonPIMLowerToEmitCPass
     }
 
     // 分页注意力：块表由内核自己读，逐物理槽完成 QK、softmax、PV。
-    // 数值口径与主机参考逐相对齐：点积 f32 累加后落 f16，softmax 五相各按
-    // 自己的存储类型取整，每块的 PV 先落 f16 再加进 f32 输出。
+    //
+    // 相位存储边界（与 PIMOps.td 的算子契约、runtime/kernels.py 的主机参考
+    // 共用这一张表；每个存储边界都是一次 RNE 取整）：
+    //   0 QK      f32 点积 → f16 → ×scale → f16 分数
+    //   1 掩码    f16 分数读成 f32 比较
+    //   2 指数    exp 结果写回 f16 分数
+    //   3 求和    f16 分数在 f32 中累加
+    //   4 PV      每块乘积 f32 → f16，再加进按 alpha 重标定的 f32 累加器
+    //   5 输出    除以 running sum 后落 f16
+    // 相位表（ExpandPhases）的 `bytes` 记的是该相流式读写的缓冲区，所以 PV
+    // 相是 f32 累加器；f16 乘积是每块的临时值，边界在这里落地。
     if (auto pa = dyn_cast<PagedAttnOp>(op)) {
       FlatBuffer q = buffers.lookup(pa.getQ());
       FlatBuffer cache = buffers.lookup(pa.getCache());
@@ -2886,14 +2901,13 @@ struct TritonPIMLowerToEmitCPass
       // 2. 单遍：逐逻辑块算本块分数，再用在线 softmax 合并进 running 统计。
       emitFor(b, loc, constI32(b, loc, 0), numBlocks, constI32(b, loc, 1),
               [&](OpBuilder &bb, Value bi) {
-        // 块号越界在这里夹住：表尾的 -1 与坏数据只会落到槽 0，
-        // 不会把地址算到缓存之外。
+        // 块表项必须是已分配的物理槽：主机启动前逐项校验，设备侧由
+        // `pim_block_slot` 兜底，非法项直接中止而不是夹成槽 0。
         Value slot = rawLoad(bb, bt, bi);
-        Value inRange = bb.create<emitc::CmpOp>(
-            loc, bb.getI1Type(), emitc::CmpPredicate::lt, slot,
-            constI32(bb, loc, poolSlots));
-        Value safe = bb.create<emitc::ConditionalOp>(
-            loc, i32Ty, inRange, slot, constI32(bb, loc, 0));
+        Value safe = bb.create<emitc::CallOpaqueOp>(
+                          loc, TypeRange{i32Ty}, "pim_block_slot",
+                          ValueRange{slot, constI32(bb, loc, poolSlots)})
+                         .getResult(0);
         Value kBase = bb.create<emitc::AddOp>(
             loc, i32Ty, kOff,
             bb.create<emitc::MulOp>(loc, i32Ty, safe,
@@ -3050,6 +3064,10 @@ struct TritonPIMLowerToEmitCPass
                       loc, f32Ty,
                       rb.create<emitc::LoadOp>(loc, f32Ty, dot), prod));
             });
+            // 本块 PV 乘积按契约先落 f16，再加进重标定后的 f32 累加器；
+            // 多块历史下这次取整会进入下一块的累加输入。
+            Value blockProduct = roundF16(
+                db, loc, db.create<emitc::LoadOp>(loc, f32Ty, dot));
             Value aIdx =
                 db.create<emitc::AddOp>(
                     loc, i32Ty,
@@ -3061,7 +3079,7 @@ struct TritonPIMLowerToEmitCPass
                           loc, f32Ty,
                           db.create<emitc::MulOp>(
                               loc, f32Ty, loadFlat(db, loc, acc, aIdx), alpha),
-                          db.create<emitc::LoadOp>(loc, f32Ty, dot)));
+                          blockProduct));
           });
           storeFlat(tb, loc, runningMax, t, mNew);
         });
