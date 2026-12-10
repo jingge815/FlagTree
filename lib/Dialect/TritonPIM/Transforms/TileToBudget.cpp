@@ -1635,8 +1635,10 @@ public:
       }
 
       TileShape tile = *visible;
+      // 预算内的完整 tile 直接保留，包括尾部产生的小尺寸非对齐 DMA；
+      // 只有超预算时才搜索满足逐缓冲对齐约束的更小 tile。
       bool needsRewrite =
-          !gridPartitioned && !fitsBudget(tile, *bytes, accum, *wram, *dma);
+          !gridPartitioned && bytesFor(tile, *bytes, accum) > *wram;
       if (needsRewrite) {
         TileShape smallestTried = tile;
         auto found = searchTile(*visible, *bytes, accum, *wram, *dma, &smallestTried);

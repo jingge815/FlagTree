@@ -1,6 +1,5 @@
 // RUN: not triton-opt %s -pim-tile-to-budget 2>&1 | FileCheck %s --check-prefix=MISSING
 // RUN: not triton-opt %s -convert-triton-to-pim='target=pim:v1 num-dpus=1 num-tasklets=4 wram-bytes=128 mram-bytes=4294967296 dma-align=64' -pim-tile-to-budget 2>&1 | FileCheck %s --check-prefix=OVER
-// RUN: not triton-opt %s -convert-triton-to-pim='target=pim:v1 num-dpus=1 num-tasklets=4 wram-bytes=65536 mram-bytes=4294967296 dma-align=256' -pim-tile-to-budget 2>&1 | FileCheck %s --check-prefix=BADALIGN
 
 module {
   tt.func public @linear_negative(%a_ptr: !tt.ptr<f16>, %w_ptr: !tt.ptr<f16>) {
@@ -21,4 +20,3 @@ module {
 
 // MISSING: error: pim-tile-to-budget requires pim.wram-bytes
 // OVER: error: no legal tile fits: M=4 N=8 K=16 dtype_bytes=2 wram_bytes=128 mram_bytes=4294967296 dma_align=64; smallest tried was M=1 N=1 K=1
-// BADALIGN: error: no legal tile fits: M=4 N=8 K=16 dtype_bytes=2 wram_bytes=65536 mram_bytes=4294967296 dma_align=256; smallest tried was M=1 N=1 K=1
